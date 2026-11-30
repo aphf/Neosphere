@@ -36,6 +36,13 @@ export interface ReauthorizationNotice {
 	message: string;
 }
 
+export interface HardReauthFailure {
+	reason: string;
+	reauthorize_url: string;
+	error?: string;
+	message?: string;
+}
+
 interface ReauthorizationState {
 	status: "pending" | "sent" | "failed";
 	milestone: number;
@@ -45,10 +52,21 @@ interface ReauthorizationState {
 	resend_id?: string;
 }
 
+interface HardFailureState {
+	status: "pending" | "sent" | "failed";
+	reason: string;
+	reauthorize_url: string;
+	updated_at: string;
+	next_retry_at?: number;
+	resend_id?: string;
+}
+
 type JsonRecord = Record<string, unknown>;
 
 const REAUTH_STATE_KEY = "state:spotify:reauth_alert_milestone";
 const REAUTH_STATE_TTL_SECONDS = 60 * 60 * 24 * 45;
+const HARD_FAILURE_STATE_KEY = "state:spotify:hard_failure";
+const HARD_FAILURE_STATE_TTL_SECONDS = 60 * 60 * 24 * 45;
 const FAILED_RETRY_DELAY_MS = 15 * 60 * 1000;
 const PENDING_RETRY_DELAY_MS = 5 * 60 * 1000;
 const RETRY_DELAYS_MS = [500, 1_500] as const;
@@ -146,6 +164,29 @@ export function getReauthorizationNotice(
 		days_remaining: daysRemaining,
 		reauthorize_url: reauthorizeUrl,
 		message,
+	};
+}
+
+export function getHardReauthFailure(value: unknown): HardReauthFailure | null {
+	if (!isRecord(value)) return null;
+	const error = optionalString(value.error);
+	const reason =
+		optionalString(value.reason) ?? optionalString(value.reauthorize_reason);
+	const reauthorizeUrl =
+		optionalHttpUrl(value.reauthorize_url) ?? optionalHttpUrl(value.reauth_url);
+	if (error !== "not_connected" || !reason || !reauthorizeUrl) return null;
+	if (
+		reason !== "reauthorization_required" &&
+		reason !== "reauthorization_expired" &&
+		reason !== "reauthorization_revoked"
+	) {
+		return null;
+	}
+	return {
+		reason,
+		reauthorize_url: reauthorizeUrl,
+		error,
+		message: optionalString(value.message),
 	};
 }
 
@@ -299,6 +340,215 @@ async function sendReauthorizationEmail(
 		await sleep(RETRY_DELAYS_MS[attempt]);
 	}
 	throw new Error("Spotify reauthorization email exhausted all retries");
+}
+
+function parseHardState(value: string | null): HardFailureState | null {
+	if (!value) return null;
+	try {
+		const parsed: unknown = JSON.parse(value);
+		if (
+			!isRecord(parsed) ||
+			(parsed.status !== "pending" &&
+				parsed.status !== "sent" &&
+				parsed.status !== "failed") ||
+			typeof parsed.reason !== "string" ||
+			typeof parsed.reauthorize_url !== "string" ||
+			typeof parsed.updated_at !== "string"
+		) {
+			return null;
+		}
+		return {
+			status: parsed.status,
+			reason: parsed.reason,
+			reauthorize_url: parsed.reauthorize_url,
+			updated_at: parsed.updated_at,
+			next_retry_at:
+				typeof parsed.next_retry_at === "number"
+					? parsed.next_retry_at
+					: undefined,
+			resend_id:
+				typeof parsed.resend_id === "string" ? parsed.resend_id : undefined,
+		};
+	} catch {
+		return null;
+	}
+}
+
+async function sendHardFailureEmail(
+	env: SpotifyEnv,
+	failure: HardReauthFailure,
+): Promise<string | null> {
+	const apiKey = env.RESEND_API_KEY;
+	const to = env.CONTACT_EMAIL_TO;
+	const from = env.CONTACT_EMAIL_FROM;
+	if (!apiKey || !to || !from) {
+		console.warn({
+			message: "spotify_hard_failure_email_disabled",
+			event: "spotify_hard_failure_email_disabled",
+			reason: "missing_email_configuration",
+		});
+		return null;
+	}
+
+	const recipients = to
+		.split(",")
+		.map((recipient) => recipient.trim())
+		.filter(Boolean);
+	if (recipients.length === 0) return null;
+
+	const emailElement = React.createElement(SpotifyReauthNotificationEmail, {
+		daysRemaining: 0,
+		reauthorizeBy: new Date().toISOString(),
+		reauthorizeUrl: failure.reauthorize_url,
+		appName: "Bahauddin Alam",
+		mode: "broken",
+		reason: failure.reason,
+	});
+	const [html, text] = await Promise.all([
+		render(emailElement),
+		render(emailElement, { plainText: true }),
+	]);
+	const subject =
+		failure.reason === "reauthorization_expired"
+			? "Spotify authorization expired - reauthorize now"
+			: "Spotify disconnected - reauthorize now";
+	const idempotencyKey =
+		`spotify-broken/${failure.reason}/${failure.reauthorize_url}`.slice(0, 256);
+	const resend = new Resend(apiKey);
+
+	for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+		const { data, error } = await resend.emails.send(
+			{
+				from,
+				to: [recipients[0]],
+				bcc: recipients.length > 1 ? recipients.slice(1) : undefined,
+				subject,
+				html,
+				text,
+			},
+			{ idempotencyKey },
+		);
+		if (!error) return data.id;
+
+		const canRetry = shouldRetryResend(error);
+		console.error({
+			message: "spotify_hard_failure_email_attempt_failed",
+			event: "spotify_hard_failure_email_attempt_failed",
+			attempt: attempt + 1,
+			code: error.name,
+			status: error.statusCode,
+			retrying: canRetry && attempt < RETRY_DELAYS_MS.length,
+		});
+		if (!canRetry || attempt >= RETRY_DELAYS_MS.length) {
+			throw new Error(
+				`Resend rejected Spotify hard-failure email: ${error.name}`,
+			);
+		}
+		await sleep(RETRY_DELAYS_MS[attempt]);
+	}
+	throw new Error("Spotify hard-failure email exhausted all retries");
+}
+
+async function persistHardState(
+	db: D1Database,
+	state: HardFailureState,
+): Promise<void> {
+	await kvPut(db, HARD_FAILURE_STATE_KEY, JSON.stringify(state), {
+		expirationTtl: HARD_FAILURE_STATE_TTL_SECONDS,
+	});
+}
+
+export async function processHardFailureAlert(
+	env: SpotifyEnv,
+	failure: HardReauthFailure,
+): Promise<void> {
+	const db = env.DB;
+	if (!db) {
+		console.warn({
+			message: "spotify_hard_failure_notification_disabled",
+			event: "spotify_hard_failure_notification_disabled",
+			reason: "missing_db_binding",
+		});
+		return;
+	}
+
+	const now = Date.now();
+	const state = parseHardState(await kvGet(db, HARD_FAILURE_STATE_KEY));
+	const sameBreak =
+		state?.reauthorize_url === failure.reauthorize_url &&
+		state?.reason === failure.reason;
+	if (sameBreak && state?.status === "sent") {
+		return;
+	}
+	if (
+		sameBreak &&
+		state?.status !== "sent" &&
+		(state.next_retry_at ?? 0) > now
+	) {
+		return;
+	}
+
+	try {
+		await persistHardState(db, {
+			status: "pending",
+			reason: failure.reason,
+			reauthorize_url: failure.reauthorize_url,
+			updated_at: new Date(now).toISOString(),
+			next_retry_at: now + PENDING_RETRY_DELAY_MS,
+		});
+	} catch (error) {
+		console.error({
+			message: "spotify_hard_failure_pending_write_failed",
+			event: "spotify_hard_failure_pending_write_failed",
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+
+	try {
+		const resendId = await sendHardFailureEmail(env, failure);
+		if (!resendId) return;
+		await persistHardState(db, {
+			status: "sent",
+			reason: failure.reason,
+			reauthorize_url: failure.reauthorize_url,
+			updated_at: new Date().toISOString(),
+			resend_id: resendId,
+		});
+		console.info({
+			message: "spotify_hard_failure_email_sent",
+			event: "spotify_hard_failure_email_sent",
+			reason: failure.reason,
+			resend_id: resendId,
+		});
+	} catch (error) {
+		try {
+			await persistHardState(db, {
+				status: "failed",
+				reason: failure.reason,
+				reauthorize_url: failure.reauthorize_url,
+				updated_at: new Date().toISOString(),
+				next_retry_at: Date.now() + FAILED_RETRY_DELAY_MS,
+			});
+		} catch (stateError) {
+			console.error({
+				message: "spotify_hard_failure_state_failure_write_failed",
+				event: "spotify_hard_failure_state_failure_write_failed",
+				error:
+					stateError instanceof Error ? stateError.message : String(stateError),
+			});
+		}
+		throw error;
+	}
+}
+
+export async function clearHardFailureAlert(env: SpotifyEnv): Promise<void> {
+	if (!env.DB) return;
+	try {
+		const { kvDelete } = await import("./d1-kv");
+		await kvDelete(env.DB, HARD_FAILURE_STATE_KEY);
+	} catch {
+		// Best-effort reset: a stale hard-failure key just dedupes the next break.
+	}
 }
 
 async function persistState(

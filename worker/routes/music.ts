@@ -2,9 +2,12 @@ import type { Env } from "../env";
 import { kvDelete, kvGet, kvPut } from "../lib/d1-kv";
 import { json } from "../lib/json";
 import {
+	clearHardFailureAlert,
+	getHardReauthFailure,
 	getReauthorizationNotice,
 	getSpotifyRequest,
 	type PublicPlaybackResponse,
+	processHardFailureAlert,
 	processReauthorizationAlert,
 	type SpotifyEnv,
 	toPublicPlaybackResponse,
@@ -229,6 +232,19 @@ async function storePlayback(
 }
 
 async function processNotice(env: SpotifyEnv, payload: unknown): Promise<void> {
+	const hard = getHardReauthFailure(payload);
+	if (hard) {
+		try {
+			await processHardFailureAlert(env, hard);
+		} catch (error) {
+			console.error({
+				message: "spotify_hard_failure_processing_failed",
+				event: "spotify_hard_failure_processing_failed",
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+		return;
+	}
 	const notice = getReauthorizationNotice(payload);
 	if (!notice) return;
 	try {
@@ -343,6 +359,9 @@ export async function revalidatePlayback(env: Env): Promise<void> {
 		if (!result) return;
 		if (result.outcome === "ok") {
 			await processNotice(env, result.payload);
+			// Upstream ok means the grant works again - reset the hard-break
+			// dedupe so the next revocation re-notifies.
+			await clearHardFailureAlert(env).catch(() => {});
 			try {
 				const publicData = toPublicPlaybackResponse(result.payload);
 				if (publicData.is_playing) {
@@ -410,6 +429,7 @@ export async function handleMusic(
 
 	if (result.outcome === "ok") {
 		ctx.waitUntil(processNotice(env, result.payload));
+		ctx.waitUntil(clearHardFailureAlert(env).catch(() => {}));
 		let publicData: PublicPlaybackResponse;
 		try {
 			publicData = toPublicPlaybackResponse(result.payload);

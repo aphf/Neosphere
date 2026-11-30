@@ -17,6 +17,8 @@ export interface SpotifyReauthNotificationProps {
 	reauthorizeBy: string;
 	reauthorizeUrl: string;
 	appName?: string;
+	mode?: "warning" | "broken";
+	reason?: string;
 }
 
 const getAssetUrl = (file: string) => `https://bahauddin.org/assets/${file}`;
@@ -30,34 +32,47 @@ export function SpotifyReauthNotificationEmail({
 	reauthorizeBy,
 	reauthorizeUrl,
 	appName = "Bahauddin Alam",
+	mode = "warning",
+	reason,
 }: SpotifyReauthNotificationProps) {
-	const previewText =
-		daysRemaining <= 1
+	const isBroken = mode === "broken";
+	const previewText = isBroken
+		? "Spotify disconnected. Reauthorize now to bring the music widget back online."
+		: daysRemaining <= 1
 			? "Spotify access expires today. Reauthorize to keep the music widget active."
 			: `Spotify access expires within ${daysRemaining} days. Reauthorize to keep the music widget active.`;
 
 	const metadataItems = [
 		{
-			id: "expiration",
+			id: "status",
 			icon: alertIconSrc,
-			label: "Expiration",
-			content: reauthorizeBy,
+			label: isBroken ? "Status" : "Expiration",
+			content: isBroken
+				? reason === "reauthorization_expired"
+					? "6-month authorization expired"
+					: "Spotify revoked access (invalid_grant)"
+				: reauthorizeBy,
 		},
-		{
-			id: "days",
-			icon: timeIconSrc,
-			label: "Time Remaining",
-			content:
-				daysRemaining <= 1
-					? "Less than 24 hours"
-					: `${daysRemaining} days or less`,
-		},
+		...(!isBroken
+			? [
+					{
+						id: "days",
+						icon: timeIconSrc,
+						label: "Time Remaining",
+						content:
+							daysRemaining <= 1
+								? "Less than 24 hours"
+								: `${daysRemaining} days or less`,
+					},
+				]
+			: []),
 		{
 			id: "impact",
 			icon: questionIconSrc,
 			label: "Service Impact",
-			content:
-				"Currently Playing desktop widget will fall back to idle state once expired.",
+			content: isBroken
+				? "Currently Playing widget is offline until you reauthorize."
+				: "Currently Playing desktop widget will fall back to idle state once expired.",
 		},
 	];
 
@@ -71,12 +86,13 @@ export function SpotifyReauthNotificationEmail({
 				as="h1"
 				className="text-2xl font-bold text-[#09090b] mb-4 leading-tight"
 			>
-				Spotify Reauthorization
+				{isBroken ? "Spotify Disconnected" : "Spotify Reauthorization"}
 			</Heading>
 
 			<Text className="text-base text-[#3f3f46] leading-relaxed mb-6">
-				Your Spotify 6-month token is expiring soon. Please reauthorize your
-				account to keep the live music widget active and updating smoothly.
+				{isBroken
+					? "Spotify revoked access so your widget went offline. Reauthorize the same account to restore it."
+					: "Your Spotify 6-month token is expiring soon. Please reauthorize your account to keep the live music widget active and updating smoothly."}
 			</Text>
 
 			<Section className="my-6 text-center" style={{ textAlign: "center" }}>
